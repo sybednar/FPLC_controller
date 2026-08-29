@@ -74,7 +74,12 @@ Network and filesystem paths are currently set as constants near the top of `FPL
 | GPIO chip | `gpiochip0` | `FPLC_client.py` |
 | MCP23017 I2C address | `0x21` | `FPLC_client.py` |
 
-The cold-room link (`192.168.10.x`, eth0) is a dedicated point-to-point Ethernet cable between the two Pis and carries only the pairing/control traffic. A separate network interface, if present, is used for institutional network access (remote desktop, updates) and plays no part in pairing.
+### Network wiring
+
+This Pi has two physically independent network paths, and it's worth keeping them straight when troubleshooting:
+
+1. **Pairing link:** the onboard RJ45 port is cabled *directly* to the GUI Pi's onboard RJ45 port — no switch in between. This is the private `192.168.10.x` link above, and it carries only the pairing/control traffic between the two Pis.
+2. **Institutional network access:** a separate USB 3.0-to-Ethernet adapter connects this Pi to a network switch, which uplinks to the building's wired network — used for remote access (e.g. Raspberry Pi Connect), SSH, and updates. Each Pi has its own adapter; both adapters share the same switch. This path plays no part in pairing — a problem here won't stop the FPLC system from working, and vice versa.
 
 ## Status LEDs
 
