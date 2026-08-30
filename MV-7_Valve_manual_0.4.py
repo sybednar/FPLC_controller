@@ -31,8 +31,8 @@ print(f"DEBUG: Confirmed IODIRB = {confirmed_iodirb:08b}")
 
 
 # Define GPIO pins
-GPIO_DIRECTION = 27# LOW = CW, HIGH = CCW
-GPIO_MOTOR = 17# LOW = motor ON, HIGH = motor OFF
+GPIO_DIRECTION = 27# LOW = CCW, HIGH = CW
+GPIO_MOTOR = 17# LOW = motor stop, HIGH = motor start
 GPIO_POSITION = 4# Falling edge = valve position reached
 
 # Request output lines (GPIO27 and GPIO17)

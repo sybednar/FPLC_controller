@@ -964,16 +964,14 @@ class HeartbeatSender(threading.Thread):
         self.running = False
 
 # ---------------- Thread Health Monitor ----------------
-def monitor_thread_health(thread, name):
+def monitor_thread_health(thread, name, interval=10):
     def monitor():
         while True:
-            if thread.thread and thread.thread.is_alive():
-                print(f"[Monitor] {name} thread is alive.")
-            else:
+            if not (thread.thread and thread.thread.is_alive()):
                 print(f"[Monitor] {name} thread is NOT running! Restarting...")
                 thread.start()
-                time.sleep(10)# Check every 10 seconds
-                threading.Thread(target=monitor, daemon=True).start()
+            time.sleep(interval)  # default 10s between checks
+    threading.Thread(target=monitor, daemon=True).start()
 
 # ---------------- Main Script ----------------
 if __name__ == '__main__':
