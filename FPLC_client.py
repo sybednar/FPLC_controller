@@ -87,9 +87,13 @@ class GPIOControl:
         return "HIGH" if value == self.HIGH else "LOW"
 
     def clear_gpio(self):
-        for line_num in self.request:
-            if line_num != 17: # Skip GPIO17 to avoid activating the valve motor
-                self.set_value(line_num, self.LOW)
+        for line_num, config in self.gpio_configs.items():
+            if line_num == 17:  # Skip GPIO17 to avoid activating the valve motor
+                continue
+            if config['direction'] != Direction.OUTPUT:
+                continue  # ver 0.5.9 - input lines can't be driven; this avoided a harmless but
+                # noisy PermissionError on every one of them, every shutdown
+            self.set_value(line_num, self.LOW)
 
 # ---------------- MCP23017 Control ----------------
 class MCP23017:
@@ -178,26 +182,60 @@ class SolventExchangePumps:
                 "pin_run": 1# GPB1 controls pumpB run state
             }
         }
+        # ver 0.5.5 - which pumps are actually washing right now, shared
+        # across every call to start_wash() (not reset per-call), guarded by
+        # a lock. This is what lets an overlapping wash request (pumpB asked
+        # for while pumpA is still washing) share the valve correctly
+        # instead of one call's completion yanking it back to LOAD while the
+        # other pump is still mid-wash, and lets a repeat request for a pump
+        # that's already washing be rejected instead of spawning a second
+        # concurrent monitor thread fighting over the same MCP pins.
+        self.washing = set()
+        self.lock = threading.Lock()
 
     def start_wash(self, pump_ids):
-        print(f"Starting solvent exchange for pumps: {pump_ids}")
-
-        # Move valve to WASH and confirm position
-        try:
-            valve_success = self.valve_controller.move_to_position("WASH")
-        except Exception as e:
-            print(f"Valve movement error: {e}")
-            valve_success = False
-
-        if not valve_success:
-            print("Valve failed to reach WASH position. Aborting wash.")
+        # ver 0.5.5 - hard backstop: refuse to start a wash while an FPLC
+        # method is actively running. The GUI already disables this button
+        # during a run, but both paths drive the same MCP23017 pump-control
+        # pins and the same system valve, so this is cheap insurance against
+        # any other way a wash request could still arrive mid-run.
+        if active_controller is not None:
+            print("Solvent wash rejected: an FPLC run is currently active.")
+            try:
+                self.sock.sendall(f"WASH_REJECTED_RUN_ACTIVE:{json.dumps(pump_ids)}".encode('utf-8'))
+            except socket.error as e:
+                print(f"Socket error: {e}")
             return
 
-        print("Valve confirmed in WASH position. Proceeding with wash.")
+        with self.lock:
+            # ver 0.5.5 - drop any pump already mid-wash instead of starting
+            # a second overlapping thread for it.
+            new_pumps = [pid for pid in pump_ids if pid not in self.washing]
+            skipped = [pid for pid in pump_ids if pid in self.washing]
+            if skipped:
+                print(f"Solvent wash already in progress for pump(s) {skipped} - ignoring repeat request.")
+            if not new_pumps:
+                return
+            was_idle = not self.washing
+            self.washing.update(new_pumps)
 
+        print(f"Starting solvent exchange for pumps: {new_pumps}")
 
-        threads = []
-        completion_flags = {pid: threading.Event() for pid in pump_ids}
+        # Move the valve to WASH only if it isn't already reserved for an
+        # overlapping wash on the other pump.
+        if was_idle:
+            try:
+                valve_success = self.valve_controller.move_to_position("WASH")
+            except Exception as e:
+                print(f"Valve movement error: {e}")
+                valve_success = False
+
+            if not valve_success:
+                print("Valve failed to reach WASH position. Aborting wash.")
+                with self.lock:
+                    self.washing.difference_update(new_pumps)
+                return
+            print("Valve confirmed in WASH position. Proceeding with wash.")
 
         def monitor_pump(pump_id):
             config = self.pump_configs[pump_id]
@@ -221,25 +259,24 @@ class SolventExchangePumps:
                         self.sock.sendall(f"PUMP_{pump_id}_WASH_COMPLETED".encode('utf-8'))
                     except socket.error as e:
                         print(f"Socket error: {e}")
-                    completion_flags[pump_id].set()
                     break
                 time.sleep(0.5)
 
-        # Start threads for each pump
-        for pid in pump_ids:
-            t = threading.Thread(target=monitor_pump, args=(pid,), daemon=True)
-            threads.append(t)
-            t.start()
+            # ver 0.5.5 - only move the valve back to LOAD once NO pump is
+            # still washing. Doing this unconditionally at the end of every
+            # start_wash() call (the old behavior) could yank the valve back
+            # to LOAD the moment THIS pump finished even if the other pump's
+            # wash (started in an overlapping call) was still running.
+            with self.lock:
+                self.washing.discard(pump_id)
+                move_to_load = not self.washing
+            if move_to_load:
+                self.valve_controller.move_to_position("LOAD")
+                print("All washes complete. Valve moved to LOAD.")
 
-        # Wait for all pumps to complete
-        for pid in pump_ids:
-            completion_flags[pid].wait()
-
-        # Move valve to LOAD after all washes complete
-        self.valve_controller.move_to_position("LOAD")
-        print("All washes complete. Valve moved to LOAD.")
-
-
+        # Start a thread for each newly-accepted pump
+        for pid in new_pumps:
+            threading.Thread(target=monitor_pump, args=(pid,), daemon=True).start()
 
 
 # ---------------- PumpA Flowrate Controller ----------------
@@ -289,6 +326,8 @@ class PumpAFlowrateController:
 
     def run(self): 
         start_time = time.time()
+        self.pause_start_time = None
+        self.total_pause_duration = 0
         while not self.stop_event.is_set():
             self.pause_event.wait()
             period = self.calculate_period()
@@ -317,19 +356,15 @@ class PumpAFlowrateController:
                     self.last_sent_volume = current_volume_decile
                 except socket.error as e:
                     print(f"Socket send error (PumpA_running): {e}")
-
+                    
             # Check if volume output has reached the target
             if self.volume_output >= self.PumpA_volume_value:
                 print(f"Volume output {self.volume_output:.2f} ml has reached the target {self.PumpA_volume_value:.2f} ml")
-                try:
-                    self.sock.sendall(f"PumpA_running {self.PumpA_volume_value:.2f} ml".encode('utf-8'))
-                except socket.error as e:
-                    print(f"Socket send error (final PumpA_running): {e}")
                 self.mcp.set_pin_low('A', 1)# GPA1 LOW
                 self.mcp.set_pin_high('A', 2)# GPA2 HIGH
                 self.gpio_control.set_value(self.gpio_pinA, GPIOControl.LOW)# GPIO13 LOW
                 
-                #Notify server
+                #Notify GUI
                 try:
                     self.sock.sendall("PumpA_stopped".encode('utf-8'))
                 except socket.error as e:
@@ -340,16 +375,43 @@ class PumpAFlowrateController:
                     self.data_acquisition.stop()
                 if self.fraction_collector and self.fraction_collector.thread and self.fraction_collector.thread.is_alive():
                     self.fraction_collector.stop()
+                    # ver 0.4.7.5 - fraction_collector.stop() (above) blocks
+                    # until its polling thread has fully exited, so nothing
+                    # else can be concurrently checking next_trigger_volume
+                    # by this point - this single follow-up check is now
+                    # safe. Catches a final fraction boundary landing
+                    # exactly on this step's end volume, which the
+                    # collector's last ~100ms poll could narrowly have
+                    # missed. (ver 0.4.7.4 ran this same check BEFORE
+                    # stop() instead of after, so it could still race the
+                    # collector's own still-alive thread and sometimes
+                    # double-fire at the boundary - confirmed in testing on
+                    # 2026-12-03: two pulses, #11 and #12, both logged in
+                    # the same second at a step-1/step-2 boundary.)
+                    self.fraction_collector.check_fraction_volume()
                     self.fraction_collector.stop_fraction_collector()
-                
-                if acquisition_started:
-                    try:
-                        self.sock.sendall("STOP_SAVE_ACQUISITION".encode('utf-8'))
-                    except socket.error as e:
-                        print(f"Socket send error (STOP_SAVE_ACQUISITION): {e}")                
-                
+
+                # STOP_SAVE_ACQUISITION send removed ver 0.4.6.6 - redundant
+                # with the GUI's own PumpA_running-driven completion dispatch,
+                # and since acquisition_started now stays True across Continue-
+                # chained steps, this used to fire on every step boundary and
+                # race the GUI's handle_next_step(), freezing the UI.
+
                 self.stop_event.set()
                 self.stop()
+
+                # ver 0.4.6.7 - the final PumpA_running send (the message the
+                # GUI uses to advance to the next step) now happens LAST, only
+                # after this thread and data_acquisition/fraction_collector are
+                # fully torn down. Sending it earlier let the GUI's next
+                # RUN_METHOD arrive and call .start() on these objects while
+                # their old threads were still technically "alive" mid-
+                # shutdown, so the restart silently no-op'd and everything
+                # froze at the last reading.
+                try:
+                    self.sock.sendall(f"PumpA_running {self.PumpA_volume_value:.2f} ml".encode('utf-8'))
+                except socket.error as e:
+                    print(f"Socket send error (final PumpA_running): {e}")
 
     def monitor_pump_error(self):
         previous_state = self.gpio_control.monitor_input(24)
@@ -478,6 +540,8 @@ class GradientFlowrateController:
     def run(self):
         print("[Gradient] run() started")
         start_time = time.time()
+        self.pause_start_time = None
+        self.total_pause_duration = 0
         total_runtime = (self.total_volume / self.flowrate) * 60# seconds           
             
         def toggle_gpio(pin, get_freq, label):
@@ -524,19 +588,23 @@ class GradientFlowrateController:
             self.send_volume_update("Gradient_running", self.volume_output)
                     
             # Check if volume output has reached the target and Stop
-            #rounding ensures execution of print and sending of final volume
             if round(self.volume_output, 2) >= round(self.total_volume, 2): 
                 print(f"[Gradient] Target volume {self.total_volume:.2f} ml reached. Stopping pumps.", flush=True)
-                try:
-                    self.sock.sendall(f"Gradient_running {self.total_volume:.2f} ml".encode('utf-8'))
-                except socket.error as e:
-                    print(f"Socket send error (final Gradient_running): {e}")
                 self.stop_event.set()
                 break
 
             time.sleep(0.1)
         print("[Gradient] run() exiting.")
         self.stop()
+
+        # ver 0.4.6.7 - final Gradient_running send moved to AFTER self.stop()
+        # completes, for the same reason as PumpAFlowrateController above:
+        # sending it earlier let the GUI's next RUN_METHOD race this
+        # controller's own shutdown and silently no-op the restart.
+        try:
+            self.sock.sendall(f"Gradient_running {self.total_volume:.2f} ml".encode('utf-8'))
+        except socket.error as e:
+            print(f"Socket send error (final Gradient_running): {e}")
 
     def send_volume_update(self, label, volume):
         current_volume_decile = round(volume * 10) / 10.0
@@ -643,13 +711,16 @@ class GradientFlowrateController:
             self.data_acquisition.stop()
         if self.fraction_collector and self.fraction_collector.thread and self.fraction_collector.thread.is_alive():
             self.fraction_collector.stop()
-            self.fraction_collector.stop_fraction_collector()       
-        if acquisition_started:
-            try:
-                self.sock.sendall("STOP_SAVE_ACQUISITION".encode('utf-8'))
-                print("[Gradient] Stop signals sent to server.")
-            except socket.error as e:
-                print(f"[Gradient] Socket send error: {e}")    
+            # ver 0.4.7.5 - moved this check to AFTER stop() instead of
+            # before (see PumpAFlowrateController.run() for the full
+            # explanation) - running it before stop() let it race the
+            # collector's own still-alive thread and sometimes double-fire.
+            self.fraction_collector.check_fraction_volume()
+            self.fraction_collector.stop_fraction_collector()
+
+        # STOP_SAVE_ACQUISITION send removed ver 0.4.6.6 - see
+        # PumpAFlowrateController for rationale.
+
         self.thread = None
         self.volume_output = 0.0
         self.last_sent_volume = -0.1
@@ -705,12 +776,23 @@ class DataAcquisition(BaseThread):
         self.total_pause_duration = 0
         self.frac_collector_running = False
         self.frac_collector_start_time = None
+        self.run_start_time = None  # anchors Elapsed_Time to the whole method
+                                     # run, not reset each time this thread, restarts between Continue-chained steps
 
     def set_flowrate(self, flowrate):
         self.flowrate = flowrate
 
+    def reset_run_clock(self):
+        """Call once, at the start of a brand-new method run (Run_Method
+        clicked) - never on a per-step restart within an already-running
+        Continue-chained method. The caller makes that distinction."""
+        self.run_start_time = None
+        self.pause_start_time = None
+        self.total_pause_duration = 0
+
     def perform_task(self):
-        start_time = time.time()
+        if self.run_start_time is None:
+            self.run_start_time = time.time()
         previous_Frac_Mark_value = 0.0
         while not self.stop_event.is_set():
             self.pause_event.wait()
@@ -722,8 +804,13 @@ class DataAcquisition(BaseThread):
                 print(f"ADC read error: {e}")
                 continue
 
-            elapsed_time = time.time() - start_time - self.total_pause_duration
-            eluate_volume = elapsed_time * (self.flowrate / 60)
+            elapsed_time = time.time() - self.run_start_time - self.total_pause_duration
+            if active_controller == "isocratic":
+                eluate_volume = pump_a_flowrate_controller.volume_output
+            elif active_controller == "gradient":
+                eluate_volume = gradient_flowrate_controller.volume_output
+            else:
+                eluate_volume = elapsed_time * (self.flowrate / 60)  # fallback before a run is active
 
             # Determine Frac_Mark only if fraction collector is running: block modified ver 0.4.6.5
             if self.frac_collector_running:
@@ -786,13 +873,18 @@ class FractionCollector(BaseThread):
             'start_stop': 6,
             'pause_resume': 22,
             'operable_out': 16,
-            'error': 26
+            'error': 26,
+            'feed': 18
         }
+        self.fraction_volume_ml = 0.0    # 0 = feature off; falls back to today's time-based mode
+        self.next_trigger_volume = 0.0
+        self.fraction_count = 0
 
     def perform_task(self):
         self.monitor_error()
         if self.error_detected:
             self.monitor_error_cleared()
+        self.check_fraction_volume()
 
     def set_pin(self, pin_name, value):
         self.gpio_control.set_value(self.pins[pin_name], value)
@@ -866,6 +958,36 @@ class FractionCollector(BaseThread):
             self.get_pin_status('pause_resume') == "LOW"):
             self.set_pin('pause_resume', GPIOControl.HIGH)
             print("Fraction collector resumed")
+
+    def set_fraction_volume(self, fraction_volume_ml):
+        self.fraction_volume_ml = fraction_volume_ml
+        self.next_trigger_volume = fraction_volume_ml
+        self.fraction_count = 0
+
+    def pulse_feed(self, pulse_width=0.1):
+        self.set_pin('feed', GPIOControl.LOW)
+        time.sleep(pulse_width)
+        self.set_pin('feed', GPIOControl.HIGH)
+        self.fraction_count += 1
+        print(f"Feed pulse sent - tube advanced, fraction #{self.fraction_count + 1}")
+        try:
+            self.sock.sendall(f"FRACTION_CHANGED {self.fraction_count}".encode('utf-8'))
+        except socket.error as e:
+            print(f"Socket send error (FRACTION_CHANGED): {e}")
+
+    def check_fraction_volume(self):
+        if self.fraction_volume_ml <= 0:
+            return  # feature not armed for this run
+        if active_controller == "isocratic":
+            current_volume = pump_a_flowrate_controller.volume_output
+        elif active_controller == "gradient":
+            current_volume = gradient_flowrate_controller.volume_output
+        else:
+            return
+        if current_volume >= self.next_trigger_volume:
+            self.pulse_feed()
+            self.next_trigger_volume += self.fraction_volume_ml
+
 
 # ---------------- Error Detection ----------------
 
@@ -965,10 +1087,14 @@ class HeartbeatSender(threading.Thread):
 
 # ---------------- Thread Health Monitor ----------------
 def monitor_thread_health(thread, name, interval=10):
+    if getattr(thread, '_watchdog_active', False):
+        return  # a watchdog for this controller is already running - don't stack another one
+    thread._watchdog_active = True
+
     def monitor():
         while True:
-            if not (thread.thread and thread.thread.is_alive()):
-                print(f"[Monitor] {name} thread is NOT running! Restarting...")
+            if not (thread.thread and thread.thread.is_alive()) and not thread.stop_event.is_set():
+                print(f"[Monitor] {name} thread is NOT running unexpectedly! Restarting...")
                 thread.start()
             time.sleep(interval)  # default 10s between checks
     threading.Thread(target=monitor, daemon=True).start()
@@ -1003,7 +1129,8 @@ if __name__ == '__main__':
                 4: {'direction': Direction.INPUT, 'bias': Bias.PULL_UP},
                 27: {'direction': Direction.OUTPUT, 'initial_state': 'LOW'},# MV7 valve rotation
                 25: {'direction': Direction.INPUT, 'bias': Bias.PULL_UP}, # PumpB error
-                12: {'direction': Direction.OUTPUT, 'initial_state': 'LOW'} # PumpB flowrate control
+                12: {'direction': Direction.OUTPUT, 'initial_state': 'LOW'}, # PumpB flowrate control
+                18: {'direction': Direction.OUTPUT, 'initial_state': 'HIGH'}, # Frac200 pin 3 "Feed" - active low, 50ms min pulse (bench-confirmed 2026-11-30)
             }
 
             gpio_monitor = GPIOControl('gpiochip0', gpio_configs)
@@ -1030,7 +1157,8 @@ if __name__ == '__main__':
             mcp.set_pin_high('B', 2)# Set GPB2 HIGH sets PumpB speed control to internal
             mcp.set_pin_low('A', 6) # GPA6 LOW (Diverter valve OFF at startup)
 
-            valve_controller = MV7ValveController(gpio_monitor, mcp, sock)          
+            valve_controller = MV7ValveController(gpio_monitor, mcp, sock)
+            solvent_exchange_pumps = SolventExchangePumps(mcp, sock, valve_controller)  # ver 0.5.5 - single persistent instance (was re-created per message, with no memory of a wash already in progress)
             pump_a_flowrate_controller = PumpAFlowrateController(
                 gpio_monitor, gpio_pinA, sock, mcp, data_acquisition, fraction_collector
             )
@@ -1057,12 +1185,24 @@ if __name__ == '__main__':
         while True:
             signal = sock.recv(1024).decode('utf-8')
 
+            if not signal:
+                # ver 0.5.8 - GUI closed the connection cleanly. Break instead of
+                # looping straight back into recv() (which would just return b''
+                # again immediately and spin at ~100% CPU forever). Breaking here
+                # runs the existing finally: block - stops all threads, clears
+                # GPIO, closes sock - for a clean shutdown instead of a silent
+                # zombie loop.
+                print("Connection closed by server (GUI). Shutting down this client run.")
+                break
+
             if signal.startswith("WASH_PUMPS_JSON:"):
                 try:
                     wash_command = json.loads(signal.split(":", 1)[1])
                     pumps = wash_command.get("WASH_PUMPS", [])
-                    solvent_exchange = SolventExchangePumps(mcp, sock, valve_controller)
-                    threading.Thread(target=solvent_exchange.start_wash, args=(pumps,),
+                    # ver 0.5.5 - reuse the one persistent SolventExchangePumps
+                    # instance (created at startup) so it can track which
+                    # pumps are already washing.
+                    threading.Thread(target=solvent_exchange_pumps.start_wash, args=(pumps,),
                     daemon=True).start()
                 except json.JSONDecodeError as e:
                     print(f"Error decoding WASH_PUMPS_JSON: {e}")
@@ -1095,6 +1235,7 @@ if __name__ == '__main__':
                     start_pumps = run_method.get("START_PUMPS", False)
                     start_adc = run_method.get("START_ADC", False)
                     start_frac = run_method.get("START_FRAC", False)
+                    fraction_volume = float(run_method.get("FRACTION_VOLUME", 0))
                     diverter_valve_state = run_method.get("DIVERTER_VALVE", False)
 
                     print(f"Received ISOCRATIC_RUN_METHOD_JSON: FLOWRATE={flowrate}, "
@@ -1134,19 +1275,29 @@ if __name__ == '__main__':
                         monitor_thread_health(pump_a_flowrate_controller, "PumpAFlowrateController")
                     elif start_pumps:
                         print("Valve position not confirmed. PumpA will not start.")
+                    
                     # Start ADC and fraction collector revised block ver 0.4.6.5
                     if start_adc:
+                        is_new_run = not acquisition_started
                         acquisition_started = True
+                        if is_new_run:
+                            data_acquisition.reset_run_clock()
                         data_acquisition.stop_event.clear()
                         data_acquisition.resume()
                         data_acquisition.start()
                         monitor_thread_health(data_acquisition, "DataAcquisition")
                         error_detection.start()
+                    elif data_acquisition.thread and data_acquisition.thread.is_alive():
+                        # This step's Monitor is OFF after an earlier step had it
+                        # ON - stop acquisition so this step is excluded from the
+                        # saved record (e.g. a wash step after a collection step).
+                        data_acquisition.stop()
 
                     if start_frac:
                         data_acquisition.frac_collector_running = True
                         fraction_collector.stop_event.clear()
                         fraction_collector.resume()
+                        fraction_collector.set_fraction_volume(fraction_volume)
                         fraction_collector.start()
                         fraction_collector.start_fraction_collector()
                         monitor_thread_health(fraction_collector, "FractionCollector")
@@ -1168,6 +1319,7 @@ if __name__ == '__main__':
                     start_pumps = run_method.get("START_PUMPS", False)
                     start_adc = run_method.get("START_ADC", False)
                     start_frac = run_method.get("START_FRAC", False)
+                    fraction_volume = float(run_method.get("FRACTION_VOLUME", 0))
                     diverter_valve_state = run_method.get("DIVERTER_VALVE", False)
                     
                     print(f"[Gradient JSON] FLOWRATE={flowrate}, VOLUME={gradient_volume}, "
@@ -1214,19 +1366,29 @@ if __name__ == '__main__':
                     elif start_pumps:
                         print("Valve position not confirmed. PumpA will not start.")
  
-                     # Start ADC and fraction collector revised block ver 0.4.6.5
+                    
+                    # Start ADC and fraction collector revised block ver 0.4.6.5
                     if start_adc:
+                        is_new_run = not acquisition_started
                         acquisition_started = True
+                        if is_new_run:
+                            data_acquisition.reset_run_clock()
                         data_acquisition.stop_event.clear()
                         data_acquisition.resume()
                         data_acquisition.start()
                         monitor_thread_health(data_acquisition, "DataAcquisition")
                         error_detection.start()
+                    elif data_acquisition.thread and data_acquisition.thread.is_alive():
+                        # This step's Monitor is OFF after an earlier step had it
+                        # ON - stop acquisition so this step is excluded from the
+                        # saved record (e.g. a wash step after a collection step).
+                        data_acquisition.stop()
 
                     if start_frac:
                         data_acquisition.frac_collector_running = True
                         fraction_collector.stop_event.clear()
                         fraction_collector.resume()
+                        fraction_collector.set_fraction_volume(fraction_volume)
                         fraction_collector.start()
                         fraction_collector.start_fraction_collector()
                         monitor_thread_health(fraction_collector, "FractionCollector")
@@ -1249,6 +1411,10 @@ if __name__ == '__main__':
                         mcp.set_pin_high('B', 2)
                         pump_a_flowrate_controller.stop()
                         gradient_flowrate_controller.stop()
+                        active_controller = None  # ver 0.5.8 - this was never reset anywhere after being
+                        # set to "isocratic"/"gradient" on run start, so the ver 0.5.5 wash-reject safety
+                        # check (active_controller is not None) would permanently refuse all future
+                        # solvent washes after the very first run of each power cycle.
 
                         valve_position = stop_method.get("System_Valve_Position", "LOAD")
                         flowrate = float(stop_method.get("FLOWRATE", 0.0))
@@ -1303,7 +1469,14 @@ if __name__ == '__main__':
         gpio_monitor.set_value(13, GPIOControl.LOW)
         gpio_monitor.set_value(12, GPIOControl.LOW)
         mcp.clear_all_outputs()
-        gpio_monitor.set_value(20, GPIOControl.LOW)  # Turn off blue indicator LED
+        os.system("echo 0 > /sys/class/leds/boot_indicator/brightness")  # ver 0.5.9 - GPIO20 was
+        # never one of gpio_monitor's requested lines (not in gpio_configs - it's driven through
+        # the kernel LED class, which is why startup used "echo none > .../trigger" to hand control
+        # of it to the script rather than requesting it as a gpiod line). The old
+        # gpio_monitor.set_value(20, ...) call here looked up self.request[20], which doesn't exist,
+        # and crashed with an unhandled KeyError every time this cleanup code actually ran to
+        # completion - exactly what today's clean-disconnect test just caught. This writes to the
+        # LED's own brightness file instead, matching how it was taken over at startup.
         gpio_monitor.set_value(19, GPIOControl.LOW)  # Turn off green indicator LED
         sock.close()
         

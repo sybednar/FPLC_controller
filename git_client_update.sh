@@ -2,7 +2,7 @@
 
 #run with your message and version: For example
 
-#./git_client_update.sh -m "Updated signal handling in FPLC_client.py" -v v0.1
+#./git_client_update.sh -m "Updated signal handling in FPLC_client.py to add system valve control" -v v0.2.5
 
 
 # Function to display usage
@@ -32,7 +32,7 @@ fi
 cd /home/sybednar/FPLC_client/FPLC_interface || { echo "Directory not found"; exit 1; }
 
 # Stage the FPLC_client.py file
-git add FPLC_client.py
+git add FPLC_client.py mv7_valve_controller.py MV-7_Valve_manual_0.4.py
 
 # Commit the changes
 git commit -m "$commit_message"
