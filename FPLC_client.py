@@ -25,8 +25,8 @@ After=network.target
 Type=simple
 User=root
 
-WorkingDirectory=/home/sybednar/FPLC_client/FPLC_interface
-ExecStart=/home/sybednar/FPLC_client/bin/python /home/sybednar/FPLC_client/FPLC_interface/FPLC_client.py
+WorkingDirectory=/home/sybednar/FPLC_controller/FPLC_interface
+ExecStart=/home/sybednar/FPLC_controller/bin/python /home/sybednar/FPLC_controller/FPLC_interface/FPLC_client.py
 Restart=on-failure
 
 [Install]

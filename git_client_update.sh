@@ -29,7 +29,7 @@ if [ -z "$commit_message" ] || [ -z "$version_tag" ]; then
 fi
 
 # Navigate to the project directory
-cd /home/sybednar/FPLC_client/FPLC_interface || { echo "Directory not found"; exit 1; }
+cd /home/sybednar/FPLC_controller/FPLC_interface || { echo "Directory not found"; exit 1; }
 
 # Stage the FPLC_client.py file
 git add FPLC_client.py mv7_valve_controller.py MV-7_Valve_manual_0.4.py
