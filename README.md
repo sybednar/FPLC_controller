@@ -138,7 +138,7 @@ This is early-stage, personally-developed lab automation code, being cleaned up 
 
 ## License
 
-Not yet specified in this repository — add a `LICENSE` file (MIT or BSD-3-Clause are common choices for lab-hardware projects like this) before treating this as open source.
+MIT — see `LICENSE`.
 
 ## Related
 
